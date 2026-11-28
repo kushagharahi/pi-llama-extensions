@@ -1,48 +1,26 @@
-# [Pi](https://github.com/badlogic/pi-mono/tree/main/packages/coding-agent) extensions for [llama.cpp](https://github.com/ggerganov/llama.cpp) power users
+# [Pi](https://github.com/earendil-works/pi) extension for [llama.cpp](https://github.com/ggml-org/llama.cpp)
 
 [![npm version](https://badge.fury.io/js/@kushagharahi%2Fpi-llama-extensions.svg)](https://badge.fury.io/js/@kushagharahi%2Fpi-llama-extensions)
 
 ## Features
-- Configure models only in llama.cpp
-  - Auto model discovery in router mode -- you no longer have to duplicate what's in llama.cpp's `models.ini` in pi's `models.json`
-  - Takes the first model as the default on load
-- Performace metrics in the Pi TUI
-  - Tokens/second display
-  - Prompt Processing % display
+- Performance metrics in the Pi TUI (via Pi's `provider_stream_event` hook — no `fetch` monkey-patching)
+  - Live **Prompt Processing %** indicator while prefilling context
+  - **Tokens/second** (`Out` decode + `In` prompt eval) in the status footer
+
+> **Note:** Router model auto-discovery (`llama-cpp-auto.ts` in v0.1.0) is now built directly into `@earendil-works/pi-coding-agent` (`builtin:llama.cpp`) via `LLAMA_BASE_URL` and `/llama`.
 
 ![tok/s and prompt processing %](screenshot.png)
 
 ## Quick start
-```
+```bash
 pi install npm:@kushagharahi/pi-llama-extensions
 ```
 
-### models.json config for auto model discovery in router mode
-
-Ensure that you have the following config for auto model discovery from llama.cpp's router mode. The two pieces of important info are the provider key `llama-cpp` and the model array having one `"id": "llama-cpp-discover"`.
-
-`models.json`:
-```json
-{
-  "providers": {
-    "llama-cpp": {
-      "baseUrl": "http://127.0.0.1:8080",
-      "api": "openai-completions",
-      "apiKey": "local",
-      "models": [
-        { "id": "llama-cpp-discover" } 
-      ]
-    }
-  }
-}
+Point Pi at your `llama-server` router:
+```bash
+export LLAMA_BASE_URL=http://127.0.0.1:8080
+pi
 ```
 
-The extension will then autofill things like model id, name, contextLength, maxTokens.
-
 ## Debug
-Set `LLAMA_CPP_EXTENSION_DEBUG=1` to enable verbose logging. Each extension writes to its own file:
-
-| Extension | Log file |
-|-----------|----------|
-| Auto Model Discovery | `/tmp/llama-cpp-auto.log` |
-| TPS Display | `/tmp/llama-cpp-tps.log` |
+Set `LLAMA_CPP_EXTENSION_DEBUG=1` to enable verbose logging to `/tmp/llama-cpp-tps.log`.

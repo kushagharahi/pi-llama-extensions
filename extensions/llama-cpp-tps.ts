@@ -1,12 +1,13 @@
-import type { Context } from "@mariozechner/pi-ai";
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import fs from "node:fs";
 
 const LOG_FILE = "/tmp/llama-cpp-tps.log";
+const STATUS_KEY = "llama-cpp-tps";
 const DEBUG = process.env.LLAMA_CPP_EXTENSION_DEBUG === "1";
-function log(...args: any[]) {
+
+function log(...args: unknown[]) {
 	if (!DEBUG) return;
-	fs.appendFileSync(LOG_FILE, `[${new Date().toISOString()}] [llama-cpp-tps] ${args.join(" ")}\n`);
+	fs.appendFileSync(LOG_FILE, `[${new Date().toISOString()}] [llama-cpp-tps] ${args.map(String).join(" ")}\n`);
 }
 
 const downArrow = "↓";
@@ -21,28 +22,43 @@ interface LlamaCppTimings {
 	prompt_per_second?: number;
 }
 
-// Progress tracking
 interface ProgressData {
 	total?: number;
 	cache?: number;
 	processed?: number;
 	time_ms?: number;
-	pct?: number;
 }
 
-// Store latest timing data per model
-const latestTimings = new Map<string, LlamaCppTimings>();
-let lastTpsDisplay: string | null = null;
+interface LlamaCppStreamChunk {
+	timings?: LlamaCppTimings;
+	prompt_progress?: ProgressData;
+	choices?: Array<{
+		delta?: {
+			content?: string | null;
+			reasoning_content?: string | null;
+			reasoning?: string | null;
+			tool_calls?: unknown[];
+		};
+	}>;
+}
 
-// Store ctx from turn_start for use in SSE parsing loop (must be before captureTimings)
-let turnCtx: Context | null = null;
+function isLlamaProvider(provider: string | undefined): boolean {
+	return provider === "llama.cpp" || provider === "llama-cpp";
+}
 
 function calcProgressPct(prog: ProgressData): number {
+	const total = prog.total ?? 0;
 	const cached = prog.cache ?? 0;
-	if (prog.total && prog.total > 0) {
-		return Math.round(((prog.processed ?? 0) - cached) / (prog.total - cached) * 100);
-	}
-	return Math.round(((prog.processed ?? 0) / prog.total!) * 100);
+	const processed = prog.processed ?? 0;
+	if (total <= 0) return 0;
+	if (total <= cached) return 100;
+	return Math.min(100, Math.max(0, Math.round(((processed - cached) / (total - cached)) * 100)));
+}
+
+function fmtTime(ms: number | undefined): string {
+	if (!ms || ms <= 0) return "";
+	if (ms < 1000) return `${Math.round(ms)}ms`;
+	return `${(ms / 1000).toFixed(1).replace(/\.0$/, "")}s`;
 }
 
 function formatTps(data: LlamaCppTimings): string | null {
@@ -53,171 +69,122 @@ function formatTps(data: LlamaCppTimings): string | null {
 
 	if (!predicted || predicted <= 0) return null;
 
+	const outTime = fmtTime(predictedMs);
+	const inTime = fmtTime(promptMs);
 	if (prompt && prompt > 0) {
-		return `Out: ${downArrow}${Number(predicted).toFixed(1)} tok/s${fmtTime(predictedMs) ? ` (${fmtTime(predictedMs)})` : ""} | In: ${upArrow}${Number(prompt).toFixed(1)} tok/s${fmtTime(promptMs) ? ` (${fmtTime(promptMs)})` : ""}`;
+		return `Out: ${downArrow}${Number(predicted).toFixed(1)} tok/s${outTime ? ` (${outTime})` : ""} | In: ${upArrow}${Number(prompt).toFixed(1)} tok/s${inTime ? ` (${inTime})` : ""}`;
 	}
-	return `${downArrow}${Number(predicted).toFixed(1)} tok/s${fmtTime(predictedMs) ? ` (${fmtTime(predictedMs)})` : ""}`;
+	return `${downArrow}${Number(predicted).toFixed(1)} tok/s${outTime ? ` (${outTime})` : ""}`;
 }
 
-function fmtTime(ms: number | undefined): string {
-	if (!ms || ms <= 0)
-		return "";
-	if (ms < 1000)
-		return `${Math.round(ms)}ms`;
-	return `${(ms / 1000).toFixed(1).replace(/\.0$/, "")}s`;
-}
-
-// ─── Intercept fetch to capture llama.cpp timing data from SSE chunks ───
-function captureTimings(
-	modelId: string,
-	body: ReadableStream<Uint8Array>,
-): ReadableStream<Uint8Array> {
-	log("captureTimings called for model:", modelId);
-	const reader = body.getReader();
-	let buffer = "";
-	const decoder = new TextDecoder();
-
-	return new ReadableStream({
-		async start(controller) {
-			log("captureTimings start() called");
-			while (true) {
-				const { done, value } = await reader.read();
-				if (done) break;
-				log("captureTimings read chunk, len:", value ? value.length : 0);
-
-				buffer += decoder.decode(value, { stream: true });
-				const lines = buffer.split("\n");
-				buffer = lines.pop() || "";
-
-				for (const line of lines) {
-					if (!line.startsWith("data: ")) continue;
-					const jsonStr = line.slice(6);
-					if (jsonStr === "[DONE]") { controller.enqueue(value); decoder.decode(); controller.close(); return; }
-
-					try {
-						const chunk = JSON.parse(jsonStr);
-						if (chunk.timings) {
-							latestTimings.set(modelId, chunk.timings);
-							log("TIMINGS captured:", JSON.stringify(chunk.timings));
-						}
-						if (chunk.prompt_progress) {
-							const prog = chunk.prompt_progress;
-
-							prog.pct = calcProgressPct(prog);
-
-							if (!turnCtx) {
-								fs.appendFileSync(LOG_FILE, "[PROGRESS] t=" + Date.now() + " turnCtx is NULL\n");
-							} else if (!turnCtx.hasUI) {
-								fs.appendFileSync(LOG_FILE, "[PROGRESS] t=" + Date.now() + " turnCtx.hasUI is false\n");
-							} else {
-								try {
-									const msg = `Working... | Prompt Processing ${prog.pct}%`;
-									turnCtx.ui.setWorkingMessage(msg);
-									fs.appendFileSync(LOG_FILE, "[PROGRESS] t=" + Date.now() + " setWorkingMessage: [" + msg + "]\n");
-								} catch (err) {
-									fs.appendFileSync(LOG_FILE, "[PROGRESS] setWorkingMessage ERROR: " + String(err) + "\n");
-								}
-							}
-
-							log("PROGRESS:", prog.processed, "/", prog.total, "cache:", prog.cache ?? 0, "pct:", prog.pct + "%");
-							fs.appendFileSync("/tmp/llama-cpp-tps-progress.log", JSON.stringify({ ...prog, pct: prog.pct }) + "\n");
-						}
-
-					} catch {
-						// ignore parse errors for non-JSON SSE lines
-					}
-				}
-
-				controller.enqueue(value);
-			}
-
-			decoder.decode(); // flush any remaining multi-byte sequences
-
-			controller.close();
-		},
-		cancel(reason?: any) {
-			reader.cancel(reason);
-		},
-	});
-}
-
-
-// ─── Extension Entry Point ─────────────────────
 export default function (pi: ExtensionAPI) {
-	log("Current registered providers:", Array.from(pi.events.listeners ? [] : []).join(", "));
+	let showingPromptProgress = false;
+	let latestTimings: LlamaCppTimings | null = null;
+	let lastTpsDisplay: string | null = null;
+	let lastStatusUpdateMs = 0;
 
-	log("globalThis.fetch exists:", typeof globalThis.fetch);
-	const originalFetch = globalThis.fetch;
-	log("saved originalFetch:", typeof originalFetch);
-	globalThis.fetch = async (input: any, init?: any) => {
-		const url = typeof input === "string" ? input : input.url;
-		log("fetch intercepted, url:", url);
-		if (typeof url !== "string" || !url.includes("/chat/completions")) {
-			return originalFetch(input, init);
+	function clearPromptProgress(ctx: ExtensionContext) {
+		if (!showingPromptProgress) return;
+		showingPromptProgress = false;
+		if (ctx.hasUI) {
+			ctx.ui.setWorkingMessage();
 		}
-		log("fetch: routing /chat/completions through captureTimings");
-		const response = await originalFetch(input, init);
-		log("fetch: response status:", response.status, "ok:", response.ok, "body:", response.body ? "present" : "NULL");
-		if (response.ok && response.body) {
-			return new Response(captureTimings("llama-cpp-model", response.body), {
-				status: response.status,
-				headers: Object.fromEntries(response.headers),
-			});
+	}
+
+	function applyStatus(ctx: ExtensionContext, throttle = false) {
+		if (!latestTimings || !ctx.hasUI) return;
+		const now = Date.now();
+		if (throttle && now - lastStatusUpdateMs < 200) return;
+		const display = formatTps(latestTimings);
+		if (display && display !== lastTpsDisplay) {
+			lastTpsDisplay = display;
+			lastStatusUpdateMs = now;
+			ctx.ui.setStatus(STATUS_KEY, display);
+			log("Updated status:", display);
 		}
-		return response;
-	};
-	// This is more reliable than message_end because by the time it fires,
-	// all SSE chunks have been fully consumed and timings are captured.
-	pi.on("turn_end", (event, ctx) => {
-		log("turn_end fired - hasUI:", ctx.hasUI);
+	}
 
-		const keys = Array.from(latestTimings.keys());
-		if (keys.length === 0) {
-			log("turn_end - no timings, nothing to display");
-			return;
-		}
-
-		const latestModelId = keys[keys.length - 1];
-		const timings = latestTimings.get(latestModelId);
-
-		if (!timings || !timings.predicted_per_second) {
-			log("turn_end - no valid timings for", latestModelId);
-			return;
-		}
-
-		const display = formatTps(timings);
-
-		if (display && ctx.hasUI) {
-			if (display !== lastTpsDisplay) {
-				lastTpsDisplay = display;
-				ctx.ui.setStatus("llama-cpp-tps", display);
-				ctx.ui.notify(`TPS: ${display}`);
-				log("turn_end - Set status:", display);
+	pi.on("session_start", async (_event, ctx) => {
+		try {
+			await ctx.modelRegistry.refresh({ providers: ["llama.cpp"], allowNetwork: true });
+			if (!ctx.model) {
+				const available = ctx.modelRegistry.getAvailable().filter((m) => m.provider === "llama.cpp");
+				if (available.length > 0) {
+					pi.setModel(available[0]);
+				}
 			}
+		} catch (err) {
+			log("Catalog refresh skipped:", err instanceof Error ? err.message : String(err));
 		}
-
 	});
 
-	pi.on("turn_start", (event, ctx) => {
-		turnCtx = ctx;
-		log("turn_start fired, hasUI:", ctx.hasUI);
-	});
-
-	pi.on("before_provider_request", (event) => {
+	pi.on("before_provider_request", (event, ctx) => {
+		if (!isLlamaProvider(ctx.model?.provider)) return;
 		const payload = event.payload as Record<string, unknown> | undefined;
 		if (!payload || typeof payload !== "object") return;
-		log("before_provider_request: adding timings_per_token + return_progress to payload");
-		const newPayload: any = { ...payload, timings_per_token: true, return_progress: true };
-		return newPayload;
+		log("Injecting timings_per_token + return_progress for", ctx.model?.provider, ctx.model?.id);
+		return { ...payload, timings_per_token: true, return_progress: true };
 	});
 
-	pi.on("session_shutdown", () => {
-		log("session_shutdown: clearing state");
-		latestTimings.clear();
+	pi.on("provider_stream_event", (event, ctx) => {
+		if (!isLlamaProvider(event.provider)) return;
+		const chunk = event.data as LlamaCppStreamChunk | undefined;
+		if (!chunk || typeof chunk !== "object") return;
+
+		if (chunk.prompt_progress) {
+			const pct = calcProgressPct(chunk.prompt_progress);
+			log("Prompt progress:", chunk.prompt_progress.processed, "/", chunk.prompt_progress.total, `(${pct}%)`);
+			if (pct < 100 && ctx.hasUI) {
+				showingPromptProgress = true;
+				ctx.ui.setWorkingMessage(`Working... | Prompt Processing ${pct}%`);
+			} else if (pct >= 100) {
+				clearPromptProgress(ctx);
+			}
+		}
+
+		const delta = chunk.choices?.[0]?.delta;
+		if (
+			showingPromptProgress &&
+			delta &&
+			(delta.content || delta.reasoning_content || delta.reasoning || (delta.tool_calls && delta.tool_calls.length > 0))
+		) {
+			clearPromptProgress(ctx);
+		}
+
+		if (chunk.timings) {
+			latestTimings = chunk.timings;
+			log("Captured timings:", JSON.stringify(chunk.timings));
+			applyStatus(ctx, true);
+		}
+	});
+
+	pi.on("message_end", (event, ctx) => {
+		if (event.message.role !== "assistant") return;
+		clearPromptProgress(ctx);
+		applyStatus(ctx);
+	});
+
+	pi.on("turn_end", (_event, ctx) => {
+		clearPromptProgress(ctx);
+		applyStatus(ctx);
+	});
+
+	pi.on("model_select", (_event, ctx) => {
+		latestTimings = null;
 		lastTpsDisplay = null;
-
-		globalThis.fetch = originalFetch;
+		if (ctx.hasUI) {
+			ctx.ui.setStatus(STATUS_KEY, undefined);
+		}
 	});
 
-	log("extension loaded successfully");
+	pi.on("session_shutdown", (_event, ctx) => {
+		showingPromptProgress = false;
+		latestTimings = null;
+		lastTpsDisplay = null;
+		if (ctx.hasUI) {
+			ctx.ui.setStatus(STATUS_KEY, undefined);
+		}
+	});
+
+	log("Extension loaded");
 }
