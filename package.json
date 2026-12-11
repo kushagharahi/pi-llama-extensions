@@ -1,6 +1,6 @@
 {
   "name": "@kushagharahi/pi-llama-extensions",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Pi extension for llama.cpp — live tokens/second and prompt processing % in the TUI",
   "keywords": [
     "pi-package",
